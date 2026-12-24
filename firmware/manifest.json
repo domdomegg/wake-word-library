@@ -6,8 +6,8 @@
       "chipFamily": "ESP32-S3",
       "ota": {
         "path": "https://github.com/domdomegg/wake-word-library/releases/download/v1.0.0/voice-pe-26.12.0-ww3.ota.bin",
-        "md5": "8b77a0730a4d357ae395d85b2a5e4f8d",
-        "sha256": "31efef541cc8667827d1fe02c3f6aff7a9dbf26da158cd37930ad1ac0c2700e3",
+        "md5": "cd22f20f1f6dff96d1a5e277b68a47ce",
+        "sha256": "57952d68e2e5baa63030957945937cdf05c53f1081d3b52ecfa292f18e36d7d1",
         "release_url": "https://github.com/domdomegg/wake-word-library/releases/tag/v1.0.0"
       }
     }
