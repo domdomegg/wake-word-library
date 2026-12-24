@@ -11,6 +11,8 @@ Choose from:
 - any model from a link
 - your own model, uploaded as a file
 
+Not sure which? [Try them in your browser](https://adamjones.me/wake-word-tester/) first.
+
 > **This is unofficial.** The first time, it replaces your Voice PE's firmware with [our build](firmware/NOTICES.md), because the official one can't load new wake words yet. It's built from the official 26.12.0 beta. You can go back at any time. Until you do, updates come from this repository.
 
 ## Install
