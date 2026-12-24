@@ -1,0 +1,35 @@
+# Official Voice PE firmware, plus wake words downloaded from Home Assistant.
+# Built by build.sh, which fetches the two folders this refers to.
+packages:
+  official: !include official/home-assistant-voice.factory.yaml
+
+esphome:
+  compile_process_limit: 3
+  project:
+    name: Community.Voice PE with downloadable wake words
+    version: 26.12.0-ww3
+
+external_components:
+  - source: {type: local, path: components}
+    components: [api, micro_wake_word, voice_assistant]
+  - source: {type: local, path: official/esphome/components}
+    components: [voice_kit]
+
+http_request:
+  id: http_req
+  # GitHub sends release downloads on to a link of nearly 1,000 characters. With
+  # the default of 512, updates from this repository would fail.
+  buffer_size_tx: 2048
+
+voice_assistant:
+  http_request_id: http_req
+
+# Look for updates in this repository. The official ones don't have wake word
+# downloads yet, so Home Assistant would keep offering to remove them.
+update:
+  - id: !extend update_http_request
+    source: https://raw.githubusercontent.com/domdomegg/wake-word-library/main/firmware/manifest.json
+
+# This would point it back at the official updates
+switch:
+  - id: !remove beta_firmware

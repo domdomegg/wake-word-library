@@ -1,0 +1,14 @@
+{
+  "domain": "wake_word_library",
+  "name": "Wake word library",
+  "after_dependencies": ["esphome", "voice_support"],
+  "codeowners": ["@domdomegg"],
+  "config_flow": true,
+  "dependencies": ["assist_satellite", "file_upload", "http", "select"],
+  "documentation": "https://github.com/domdomegg/wake-word-library",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "issue_tracker": "https://github.com/domdomegg/wake-word-library/issues",
+  "single_config_entry": true,
+  "version": "1.0.0"
+}

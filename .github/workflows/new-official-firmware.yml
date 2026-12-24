@@ -1,0 +1,50 @@
+name: New official firmware
+
+# Our firmware is the official one plus wake word downloads, so it has to be
+# rebuilt when there's a new official release. This only opens an issue to say so.
+# There's never more than one open: a later release renames it.
+on:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency: new-official-firmware
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v5
+      - shell: bash
+        run: |
+          ours=$(sed -n 's/^VOICE_PE=\([0-9.]*\) .*/\1/p' firmware/build.sh)
+          latest=$(gh api repos/esphome/home-assistant-voice-pe/releases/latest --jq .tag_name)
+          for version in "$ours" "$latest"; do
+            [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Not a version: $version"; exit 1; }
+          done
+          echo "Ours is built from $ours. The latest is $latest."
+          [ "$(printf '%s\n' "$ours" "$latest" | sort -V | tail -n 1)" != "$ours" ] || exit 0
+
+          title="Official Voice PE firmware $latest is out"
+          issues=$(gh issue list --state all --limit 1000 --json number,title,state,author --jq \
+            '.[] | select(.author.is_bot and (.title | test("^Official Voice PE firmware [0-9.]+ is out$")))
+            | "\(.number) \(.state) \(.title)"')
+          if grep -qF " $title" <<<"$issues"; then
+            echo "There's already an issue for it."
+            exit 0
+          fi
+          body="Ours is built from $ours. See what changed in the [release notes](https://github.com/esphome/home-assistant-voice-pe/releases/tag/$latest), then update the versions in \`firmware/build.sh\`, rebuild, and try it on a real Voice PE before releasing it."
+          open=$(awk '$2 == "OPEN" { print $1; exit }' <<<"$issues")
+          if [ -n "$open" ]; then
+            gh issue edit "$open" --title "$title" --body "$body"
+          else
+            gh issue create --title "$title" --body "$body"
+          fi

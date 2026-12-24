@@ -1,0 +1,1327 @@
+diff --git a/esphome/components/api/api_connection.cpp b/esphome/components/api/api_connection.cpp
+index bdb317b33..4cd2cc023 100644
+--- a/esphome/components/api/api_connection.cpp
++++ b/esphome/components/api/api_connection.cpp
+@@ -1358,8 +1358,7 @@ void APIConnection::on_voice_assistant_announce_request(const VoiceAssistantAnno
+   }
+ }
+ 
+-bool APIConnection::send_voice_assistant_get_configuration_response_(
+-    const VoiceAssistantConfigurationRequest & /*msg*/) {
++bool APIConnection::send_voice_assistant_get_configuration_response_(const VoiceAssistantConfigurationRequest &msg) {
+   VoiceAssistantConfigurationResponse resp;
+   if (!this->check_voice_assistant_api_connection_()) {
+     // send_message encodes synchronously, so this stack local outlives the encode
+@@ -1368,7 +1367,9 @@ bool APIConnection::send_voice_assistant_get_configuration_response_(
+     return this->send_message(resp);
+   }
+ 
+-  auto &config = voice_assistant::global_voice_assistant->get_configuration();
++  // VoiceAssistant::get_configuration merges compiled models with cached external wake words (deduped by id),
++  // so the response is built entirely from config.available_wake_words.
++  auto &config = voice_assistant::global_voice_assistant->get_configuration(msg.external_wake_words);
+   for (auto &wake_word : config.available_wake_words) {
+     resp.available_wake_words.emplace_back();
+     auto &resp_wake_word = resp.available_wake_words.back();
+diff --git a/esphome/components/micro_wake_word/micro_wake_word.cpp b/esphome/components/micro_wake_word/micro_wake_word.cpp
+index f5cb262d4..51fbf086c 100644
+--- a/esphome/components/micro_wake_word/micro_wake_word.cpp
++++ b/esphome/components/micro_wake_word/micro_wake_word.cpp
+@@ -375,6 +375,24 @@ bool MicroWakeWord::remove_runtime_model(const std::string &model_id) {
+   return true;
+ }
+ 
++std::vector<std::string> MicroWakeWord::remove_failed_runtime_models() {
++  std::vector<std::string> removed;
++  if (!this->runtime_model_failed_.exchange(false)) {
++    return removed;
++  }
++  for (const auto &id : this->get_runtime_model_ids()) {
++    if (!this->get_model_by_id(id)->has_failed()) {
++      continue;
++    }
++    if (this->remove_runtime_model(id)) {
++      removed.push_back(id);
++    } else {
++      this->runtime_model_failed_ = true;  // the inference task was busy, so try again on the next loop
++    }
++  }
++  return removed;
++}
++
+ std::vector<std::string> MicroWakeWord::get_runtime_model_ids() {
+   std::vector<std::string> ids;
+   ids.reserve(this->runtime_models_.size());
+@@ -636,7 +654,19 @@ bool MicroWakeWord::update_model_probabilities_(const int8_t audio_features[PREP
+ 
+   for (auto &model : this->wake_word_models_) {
+     // Perform inference
+-    success = success & model->perform_streaming_inference(audio_features);
++    if (model->perform_streaming_inference(audio_features)) {
++      continue;
++    }
++    if (model->is_runtime_model()) {
++      // Nothing checked that a downloaded model can run on this device until now. Turn off that one alone: an
++      // error here would stop detection for every wake word, while Home Assistant still shows them as active.
++      ESP_LOGE(TAG, "Downloaded wake word '%s' can't run on this device", model->get_id().c_str());
++      model->set_failed();
++      this->runtime_model_failed_ = true;
++      App.wake_loop_threadsafe();
++      continue;
++    }
++    success = false;
+   }
+ #ifdef USE_MICRO_WAKE_WORD_VAD
+   success = success & this->vad_model_->perform_streaming_inference(audio_features);
+diff --git a/esphome/components/micro_wake_word/micro_wake_word.h b/esphome/components/micro_wake_word/micro_wake_word.h
+index 2108e05a0..be20be400 100644
+--- a/esphome/components/micro_wake_word/micro_wake_word.h
++++ b/esphome/components/micro_wake_word/micro_wake_word.h
+@@ -17,6 +17,7 @@
+ #include "esphome/components/ota/ota_backend.h"
+ #endif
+ 
++#include <atomic>
+ #include <freertos/event_groups.h>
+ 
+ #include <frontend.h>
+@@ -95,6 +96,11 @@ class MicroWakeWord final : public Component
+   /// Must be called from the main loop, as the returned pointer is invalidated by remove_runtime_model().
+   WakeWordModel *get_model_by_id(const std::string &model_id);
+ 
++  /// @brief Removes downloaded models that turned out not to run on this device. Must be called from the main loop.
++  /// Cheap when there are none.
++  /// @return The ids of the models that were removed
++  std::vector<std::string> remove_failed_runtime_models();
++
+   /// @brief Returns the ids of all runtime-downloaded models. Must be called from the main loop.
+   std::vector<std::string> get_runtime_model_ids();
+ 
+@@ -130,6 +136,7 @@ class MicroWakeWord final : public Component
+   std::weak_ptr<ring_buffer::RingBuffer> ring_buffer_;
+   std::vector<WakeWordModel *> wake_word_models_;
+   std::vector<std::unique_ptr<WakeWordModel>> runtime_models_;
++  std::atomic<bool> runtime_model_failed_{false};
+ 
+ #ifdef USE_MICRO_WAKE_WORD_VAD
+   std::unique_ptr<VADModel> vad_model_;
+diff --git a/esphome/components/micro_wake_word/streaming_model.cpp b/esphome/components/micro_wake_word/streaming_model.cpp
+index 8b9aead19..785c0107d 100644
+--- a/esphome/components/micro_wake_word/streaming_model.cpp
++++ b/esphome/components/micro_wake_word/streaming_model.cpp
+@@ -310,7 +310,7 @@ WakeWordModel::WakeWordModel(const std::string &id, const uint8_t *model_start,
+   this->current_stride_step_ = 0;
+   this->internal_only_ = internal_only;
+ 
+-  this->pref_ = global_preferences->make_preference<bool>(fnv1_hash(id));
++  this->pref_ = global_preferences->make_preference<bool>(WakeWordModel::enabled_preference_key(id));
+   bool enabled;
+   if (this->pref_.load(&enabled)) {
+     // Use the enabled state loaded from flash
+@@ -324,7 +324,7 @@ WakeWordModel::WakeWordModel(const std::string &id, const uint8_t *model_start,
+ WakeWordModel::WakeWordModel(const std::string &id, std::shared_ptr<ModelData> model_data,
+                              uint8_t default_probability_cutoff, size_t sliding_window_average_size,
+                              const std::string &wake_word, std::vector<std::string> trained_languages,
+-                             size_t tensor_arena_size) {
++                             size_t tensor_arena_size, uint32_t preference_key) {
+   this->id_ = id;
+   this->model_data_ = std::move(model_data);
+   // Callers are expected to pass a validated buffer, so this is normally the stable model pointer. Tolerate a
+@@ -348,7 +348,8 @@ WakeWordModel::WakeWordModel(const std::string &id, std::shared_ptr<ModelData> m
+   this->current_stride_step_ = 0;
+   this->internal_only_ = false;  // Runtime models are always exposed to Home Assistant
+ 
+-  this->pref_ = global_preferences->make_preference<bool>(fnv1_hash(id));
++  // Keyed by the caller's slot, not by id: see the constructor documentation.
++  this->pref_ = global_preferences->make_preference<bool>(preference_key);
+   bool enabled;
+   if (this->pref_.load(&enabled)) {
+     // Use the enabled state loaded from flash
+diff --git a/esphome/components/micro_wake_word/streaming_model.h b/esphome/components/micro_wake_word/streaming_model.h
+index e42a068b5..b78d38812 100644
+--- a/esphome/components/micro_wake_word/streaming_model.h
++++ b/esphome/components/micro_wake_word/streaming_model.h
+@@ -8,6 +8,7 @@
+ #include "esphome/core/helpers.h"
+ #include "esphome/core/preferences.h"
+ 
++#include <atomic>
+ #include <memory>
+ #include <tensorflow/lite/core/c/common.h>
+ #include <tensorflow/lite/micro/micro_interpreter.h>
+@@ -136,9 +137,13 @@ class WakeWordModel final : public StreamingModel {
+   /// @param wake_word (std::string) Friendly name of the wake word
+   /// @param trained_languages (std::vector<std::string>) Languages the model was trained on
+   /// @param tensor_arena_size (size_t) Size in bytes for allocating the tensor arena
++  /// @param preference_key (uint32_t) key the enabled state is stored under. Taken from the caller rather than
++  ///                       derived from id, so a caller that reuses a fixed set of slots for the wake words it
++  ///                       downloads leaves a fixed set of preferences behind instead of one per id it has
++  ///                       ever seen. Use enabled_preference_key() to derive it from whatever names the slot.
+   WakeWordModel(const std::string &id, std::shared_ptr<ModelData> model_data, uint8_t default_probability_cutoff,
+                 size_t sliding_window_average_size, const std::string &wake_word,
+-                std::vector<std::string> trained_languages, size_t tensor_arena_size);
++                std::vector<std::string> trained_languages, size_t tensor_arena_size, uint32_t preference_key);
+ 
+   // model_data_ is a member of this class, so it is destroyed before ~StreamingModel() runs. Unload here, while
+   // the buffer is still alive, so the interpreter is never torn down over freed model data.
+@@ -165,6 +170,24 @@ class WakeWordModel final : public StreamingModel {
+ 
+   bool get_internal_only() { return this->internal_only_; }
+ 
++  /// @brief Whether the model was downloaded, rather than compiled into the firmware.
++  bool is_runtime_model() const { return this->model_data_ != nullptr; }
++
++  /// @brief Turns off a model that can't run, without saving that. Must be called from the inference task.
++  void set_failed() {
++    this->unload_model();
++    this->enabled_ = false;
++    this->failed_ = true;
++  }
++  bool has_failed() const { return this->failed_; }
++
++  /// @brief Derives the preference key holding a model's enabled state. This component owns the persistence
++  /// format, so anything reading or writing that state (voice_assistant restores downloaded models from it)
++  /// must derive the key through here rather than repeating the hash.
++  /// @param id (std::string) identifier for the model
++  /// @return The preference key for the model's enabled state
++  static uint32_t enabled_preference_key(const std::string &id) { return fnv1_hash(id); }
++
+  protected:
+   // Kept for runtime-downloaded models so the model buffer stays alive for the model's lifetime.
+   // Null for compiled-in models (their data lives in flash).
+@@ -175,6 +198,7 @@ class WakeWordModel final : public StreamingModel {
+   std::vector<std::string> trained_languages_;
+ 
+   bool internal_only_;
++  std::atomic<bool> failed_{false};
+ 
+   ESPPreferenceObject pref_;
+ };
+diff --git a/esphome/components/voice_assistant/__init__.py b/esphome/components/voice_assistant/__init__.py
+index 94b9d7124..adf8d0d71 100644
+--- a/esphome/components/voice_assistant/__init__.py
++++ b/esphome/components/voice_assistant/__init__.py
+@@ -1,6 +1,7 @@
+ from esphome import automation, core
+ import esphome.codegen as cg
+ from esphome.components import media_player, micro_wake_word, microphone, speaker
++from esphome.components.http_request import CONF_HTTP_REQUEST_ID, HttpRequestComponent
+ import esphome.config_validation as cv
+ from esphome.const import (
+     CONF_BUFFER_DURATION,
+@@ -17,7 +18,16 @@ from esphome.const import (
+ )
+ from esphome.types import ConfigType
+ 
+-AUTO_LOAD = ["audio", "ring_buffer", "socket"]
++
++def AUTO_LOAD(config: ConfigType) -> list[str]:
++    """Auto-load the components needed to download runtime wake word models over HTTP."""
++    base = ["audio", "ring_buffer", "socket"]
++    # Runtime model loading verifies downloads (sha256) and parses manifests (json).
++    if config and CONF_HTTP_REQUEST_ID in config:
++        return base + ["sha256", "json"]
++    return base
++
++
+ DEPENDENCIES = ["api", "microphone"]
+ 
+ CODEOWNERS = ["@jesserockz", "@kahrendt"]
+@@ -71,6 +81,15 @@ VoiceAssistant = voice_assistant_ns.class_("VoiceAssistant", cg.Component)
+ Timer = voice_assistant_ns.struct("Timer")
+ 
+ 
++def _runtime_model_validate(config):
++    # Downloading wake word models is only useful alongside micro_wake_word, which runs them.
++    if CONF_HTTP_REQUEST_ID in config and CONF_MICRO_WAKE_WORD not in config:
++        raise cv.Invalid(
++            f"'{CONF_HTTP_REQUEST_ID}' requires '{CONF_MICRO_WAKE_WORD}' to be configured on the voice assistant"
++        )
++    return config
++
++
+ CONFIG_SCHEMA = cv.All(
+     cv.Schema(
+         {
+@@ -111,6 +130,7 @@ CONFIG_SCHEMA = cv.All(
+                     ),
+                 }
+             ),
++            cv.Optional(CONF_HTTP_REQUEST_ID): cv.use_id(HttpRequestComponent),
+             cv.Optional(CONF_VAD_THRESHOLD): cv.invalid(
+                 "VAD threshold is no longer supported, as it requires the deprecated esp_adf external component. Use an i2s_audio microphone/speaker instead. Additionally, you may need to configure the audio_adc and audio_dac components depending on your hardware."
+             ),
+@@ -193,6 +213,7 @@ CONFIG_SCHEMA = cv.All(
+     cv.key_requires((CONF_ON_TTS_STREAM_START, CONF_ON_TTS_STREAM_END), CONF_SPEAKER),
+     cv.key_requires(CONF_WAKE_WORD_AUDIO, CONF_MICRO_WAKE_WORD),
+     cv.key_requires(CONF_ON_WAKE_WORD_REJECTED, CONF_WAKE_WORD_AUDIO),
++    _runtime_model_validate,
+ )
+ 
+ FINAL_VALIDATE_SCHEMA = cv.All(
+@@ -225,6 +246,11 @@ async def to_code(config: ConfigType) -> None:
+     await cg.add_variable(var.set_media_player, config.get(CONF_MEDIA_PLAYER))
+     await cg.add_variable(var.set_speaker, config.get(CONF_SPEAKER))
+ 
++    if (http_request_id := config.get(CONF_HTTP_REQUEST_ID)) is not None:
++        http_req = await cg.get_variable(http_request_id)
++        cg.add(var.set_http_request(http_req))
++        cg.add_define("USE_VOICE_ASSISTANT_RUNTIME_MODEL")
++
+     cg.add(var.set_use_wake_word(config[CONF_USE_WAKE_WORD]))
+ 
+     if wake_word_audio := config.get(CONF_WAKE_WORD_AUDIO):
+diff --git a/esphome/components/voice_assistant/voice_assistant.cpp b/esphome/components/voice_assistant/voice_assistant.cpp
+index 70dd56fa4..118cd227f 100644
+--- a/esphome/components/voice_assistant/voice_assistant.cpp
++++ b/esphome/components/voice_assistant/voice_assistant.cpp
+@@ -7,9 +7,20 @@
+ #include "esphome/core/application.h"
+ #include "esphome/core/log.h"
+ #include "esphome/core/progmem.h"
++#include "esphome/core/preferences.h"
+ 
+ #include <cinttypes>
+ #include <cstdio>
++#include <cstring>
++
++#if defined(USE_MICRO_WAKE_WORD) && defined(USE_VOICE_ASSISTANT_RUNTIME_MODEL)
++#include "esphome/components/micro_wake_word/model_data.h"
++#include "esphome/components/json/json_util.h"
++#include "esphome/components/sha256/sha256.h"
++
++#include <algorithm>
++#include <memory>
++#endif
+ 
+ namespace esphome::voice_assistant {
+ 
+@@ -75,6 +86,11 @@ static size_t trim_audio_source(audio::RingBufferAudioSource *source,
+ VoiceAssistant::VoiceAssistant() { global_voice_assistant = this; }
+ 
+ void VoiceAssistant::setup() {
++#if defined(USE_MICRO_WAKE_WORD) && defined(USE_VOICE_ASSISTANT_RUNTIME_MODEL)
++  // Read the stored wake word slots before any configuration request can consult them.
++  this->load_runtime_slots_();
++#endif
++
+   this->mic_source_->add_data_callback([this](const microphone::AudioCapture &capture) {
+     std::shared_ptr<ring_buffer::RingBuffer> temp_ring_buffer = this->ring_buffer_.lock();
+     if (temp_ring_buffer != nullptr) {
+@@ -355,6 +371,14 @@ void VoiceAssistant::handle_channel_stall_(size_t available, size_t available2)
+ }
+ 
+ void VoiceAssistant::loop() {
++#if defined(USE_MICRO_WAKE_WORD) && defined(USE_VOICE_ASSISTANT_RUNTIME_MODEL)
++  if (this->micro_wake_word_ != nullptr) {
++    for (const auto &id : this->micro_wake_word_->remove_failed_runtime_models()) {
++      this->abandon_runtime_model_(id);
++    }
++  }
++#endif
++
+   if (this->api_client_ == nullptr && this->state_ != State::IDLE && this->state_ != State::STOP_MICROPHONE &&
+       this->state_ != State::STOPPING_MICROPHONE) {
+     if (this->mic_source_->is_running() || (this->mic_source2_ && this->mic_source2_->is_running()) ||
+@@ -1372,25 +1396,84 @@ void VoiceAssistant::on_announce(const api::VoiceAssistantAnnounceRequest &msg)
+ void VoiceAssistant::on_set_configuration(const std::vector<std::string> &active_wake_words) {
+ #ifdef USE_MICRO_WAKE_WORD
+   if (this->micro_wake_word_) {
+-    // Disable all wake words first
++    // Disable every wake word first. disable() persists the state for runtime models via the unified pref path.
+     for (auto &model : this->micro_wake_word_->get_wake_words()) {
+       model->disable();
+     }
+ 
+-    // Enable only active wake words
++#ifdef USE_VOICE_ASSISTANT_RUNTIME_MODEL
++    // Reset the optimistic pending list, so it tracks the most recent request only.
++    this->pending_active_wake_words_.clear();
++
++    // Evict runtime (downloaded) models that are no longer active, freeing their PSRAM buffer immediately
++    // rather than leaving it resident behind a merely-disabled model. Compiled-in models are only disabled
++    // (above); switching back to an evicted model re-downloads it. get_runtime_model_ids() returns a copy,
++    // so removing while iterating is safe.
++    for (const auto &id : this->micro_wake_word_->get_runtime_model_ids()) {
++      if (std::find(active_wake_words.begin(), active_wake_words.end(), id) == active_wake_words.end() &&
++          !this->micro_wake_word_->remove_runtime_model(id)) {
++        // The model stays loaded (but disabled) until a later request manages to unload it.
++        ESP_LOGW(TAG, "Could not unload runtime model %s; its memory stays in use for now", id.c_str());
++      }
++    }
++
++    // Release the slot of every wake word Home Assistant did not ask for, so what is stored is what it wants.
++    for (size_t slot = 0; slot < RUNTIME_WAKE_WORD_SLOTS; slot++) {
++      const char *slot_id = this->runtime_wake_word_slots_.ids[slot];
++      if (slot_id[0] != '\0' &&
++          std::find(active_wake_words.begin(), active_wake_words.end(), slot_id) == active_wake_words.end()) {
++        this->clear_runtime_slot_(slot);
++      }
++    }
++#endif
++
++    // Enable the requested wake words.
+     for (const auto &ww_id : active_wake_words) {
+-      for (auto &model : this->micro_wake_word_->get_wake_words()) {
+-        if (model->get_id() == ww_id) {
+-          model->enable();
+-          ESP_LOGD(TAG, "Enabled wake word: %s (id=%s)", model->get_wake_word().c_str(), model->get_id().c_str());
++      // Already loaded (compiled or previously downloaded) enable() persists the state.
++      if (auto *model = this->micro_wake_word_->get_model_by_id(ww_id)) {
++        // get_model_by_id does not filter internal-only models, but the disable loop above iterates
++        // get_wake_words(), which does. Enabling one here would leave it stuck on until a reboot.
++        if (model->get_internal_only()) {
++          ESP_LOGW(TAG, "Ignoring request to enable internal-only wake word: %s", ww_id.c_str());
++          continue;
+         }
++        model->enable();
++        ESP_LOGD(TAG, "Enabled wake word: %s (id=%s)", model->get_wake_word().c_str(), model->get_id().c_str());
++        continue;
++      }
++
++#ifdef USE_VOICE_ASSISTANT_RUNTIME_MODEL
++      // Not loaded, so it must be an external model we can download.
++      CachedExternalWakeWord *cached = this->find_cached_wake_word_(ww_id);
++      if (cached == nullptr) {
++        ESP_LOGE(TAG, "Unknown wake word ID: %s", ww_id.c_str());
++        continue;
+       }
++      // Reserve the slot that will remember this choice before the download starts: the model is built
++      // against the slot's preference key, so without one there is nowhere to record that it is on.
++      if (this->claim_runtime_slot_(ww_id) == RUNTIME_WAKE_WORD_SLOTS) {
++        ESP_LOGE(TAG, "Cannot activate %s: both runtime wake word slots are in use", ww_id.c_str());
++        continue;
++      }
++      if (!this->is_wake_word_pending_(ww_id)) {
++        ESP_LOGD(TAG, "Queuing download for wake word %s", ww_id.c_str());
++        this->model_download_queue_.push_back(*cached);     // copy: the task holds its own entries
++        this->pending_active_wake_words_.push_back(ww_id);  // report active until the load resolves
++      }
++#else
++      ESP_LOGE(TAG, "Unknown wake word ID: %s (runtime model loading not enabled)", ww_id.c_str());
++#endif
+     }
++
++#ifdef USE_VOICE_ASSISTANT_RUNTIME_MODEL
++    this->try_start_model_load_task_();
++#endif
+   }
+ #endif
+ };
+ 
+-const Configuration &VoiceAssistant::get_configuration() {
++const Configuration &VoiceAssistant::get_configuration(
++    const std::vector<api::VoiceAssistantExternalWakeWord> &external_wake_words) {
+   this->config_.available_wake_words.clear();
+   this->config_.active_wake_words.clear();
+ 
+@@ -1398,6 +1481,16 @@ const Configuration &VoiceAssistant::get_configuration() {
+   if (this->micro_wake_word_) {
+     this->config_.max_active_wake_words = 1;
+ 
++#ifdef USE_VOICE_ASSISTANT_RUNTIME_MODEL
++    // Rebuild the external wake word cache from this request (drops entries HA no longer advertises).
++    this->cache_external_wake_words_(external_wake_words);
++
++    this->remove_stale_runtime_models_();
++
++    this->restore_runtime_models_();
++#endif
++
++    // Add built-in wake words (already loaded models)
+     for (auto &model : this->micro_wake_word_->get_wake_words()) {
+       if (model->is_enabled()) {
+         this->config_.active_wake_words.push_back(model->get_id());
+@@ -1411,6 +1504,31 @@ const Configuration &VoiceAssistant::get_configuration() {
+       }
+       this->config_.available_wake_words.push_back(std::move(wake_word));
+     }
++
++#ifdef USE_VOICE_ASSISTANT_RUNTIME_MODEL
++    // Advertise cached external wake words that aren't already loaded (loaded ones are listed above).
++    for (const auto &cached_ww : this->external_wake_words_cache_) {
++      if (this->micro_wake_word_->get_model_by_id(cached_ww.id) != nullptr) {
++        continue;
++      }
++
++      WakeWord wake_word;
++      wake_word.id = cached_ww.id;
++      wake_word.wake_word = cached_ww.wake_word;
++      for (const auto &lang : cached_ww.trained_languages) {
++        wake_word.trained_languages.push_back(lang);
++      }
++      this->config_.available_wake_words.push_back(std::move(wake_word));
++    }
++
++    // Optimistically include pending (queued but not yet loaded) wake words as active.
++    for (const auto &pending_id : this->pending_active_wake_words_) {
++      if (std::find(this->config_.active_wake_words.begin(), this->config_.active_wake_words.end(), pending_id) ==
++          this->config_.active_wake_words.end()) {
++        this->config_.active_wake_words.push_back(pending_id);
++      }
++    }
++#endif
+   } else {
+ #endif
+     // No microWakeWord
+@@ -1476,6 +1594,583 @@ void VoiceAssistant::end_wake_word_audio_stream_() {
+ }
+ #endif
+ 
++#if defined(USE_MICRO_WAKE_WORD) && defined(USE_VOICE_ASSISTANT_RUNTIME_MODEL)
++namespace {
++
++// Background download task stack. TLS handshakes require a large stack.
++constexpr uint32_t MODEL_LOAD_TASK_STACK_SIZE = 8192;
++// Manifests are small JSON documents; reject anything implausibly large before allocating for it.
++constexpr size_t MAX_MANIFEST_SIZE = 8192;
++// Chunk size for streaming an HTTP body into its destination buffer.
++constexpr size_t MODEL_DOWNLOAD_CHUNK_SIZE = 1024;
++// Sanity bounds for the model parameters declared in the manifest.
++constexpr size_t MAX_SLIDING_WINDOW_SIZE = 50;
++constexpr size_t MAX_TENSOR_ARENA_SIZE = 1024 * 1024;
++// A hex-encoded SHA256 is always 64 characters. Anything else cannot be parsed for comparison.
++constexpr size_t SHA256_HEX_LENGTH = 64;
++// Home Assistant sends its whole catalogue on every request, so bound what the device is willing to hold.
++constexpr size_t MAX_EXTERNAL_WAKE_WORDS = 16;
++
++// Verifies a buffer against an expected hex-encoded SHA256. A free function (not a method) so it can never
++// read VoiceAssistant state, and so the hasher stays within a single stack frame as the hardware-accelerated
++// SHA path requires.
++bool verify_model_sha256(const uint8_t *data, size_t size, const std::string &expected_hex) {
++  sha256::SHA256 hasher;
++  hasher.init();
++  hasher.add(data, size);
++  hasher.calculate();
++  if (hasher.equals_hex(expected_hex.c_str())) {
++    return true;
++  }
++  char actual_hex[65];
++  hasher.get_hex(actual_hex);
++  ESP_LOGE(TAG, "Model hash mismatch: expected %s, got %s", expected_hex.c_str(), actual_hex);
++  return false;
++}
++
++// Reads a full response body from the model download task. Mirrors http_request::http_read_fully, minus its
++// App.feed_wdt() call: that helper is written for the main loop, and Application rate limits every watchdog
++// feed through one shared timestamp while arch_feed_wdt() only resets the watchdog of the calling task. Feeding
++// it from here would refresh that timestamp on every chunk, suppress the loop task's own reset for the whole
++// download, and panic-reboot the device on a slow transfer. The ESP-IDF container still feeds the watchdog from
++// read() where it is safe to, guarded by esp_task_wdt_status().
++http_request::HttpReadResult http_read_fully_off_loop(http_request::HttpContainer *container, uint8_t *buffer,
++                                                      size_t total_size, size_t chunk_size, uint32_t timeout_ms) {
++  size_t read_index = 0;
++  uint32_t last_data_time = millis();
++
++  while (read_index < total_size) {
++    int read_bytes_or_error = container->read(buffer + read_index, std::min(chunk_size, total_size - read_index));
++
++    yield();
++
++    auto result = http_request::http_read_loop_result(read_bytes_or_error, last_data_time, timeout_ms,
++                                                      container->is_read_complete());
++    if (result == http_request::HttpReadLoopResult::RETRY)
++      continue;
++    if (result == http_request::HttpReadLoopResult::COMPLETE)
++      break;  // Server sent less data than requested, but the transfer is complete
++    if (result == http_request::HttpReadLoopResult::ERROR)
++      return {http_request::HttpReadStatus::ERROR, read_bytes_or_error};
++    if (result == http_request::HttpReadLoopResult::TIMEOUT)
++      return {http_request::HttpReadStatus::TIMEOUT, 0};
++
++    read_index += read_bytes_or_error;
++  }
++  return {http_request::HttpReadStatus::OK, 0};
++}
++
++}  // namespace
++
++void VoiceAssistant::cache_external_wake_words_(const std::vector<api::VoiceAssistantExternalWakeWord> &wake_words) {
++  // Rebuild from scratch so entries HA no longer advertises drop out. In-flight downloads are unaffected: the
++  // load task holds its own copies of the entries it is working on.
++  this->external_wake_words_cache_.clear();
++  for (const auto &ww : wake_words) {
++    if (ww.model_type != "micro") {
++      continue;  // microWakeWord only
++    }
++    // Without a usable hash the download can only ever fail verification, so reject the entry here rather
++    // than spending the transfer and the model buffer first and reporting it as a hash mismatch.
++    if (ww.model_hash.size() != SHA256_HEX_LENGTH) {
++      // The StringRef points into the receive buffer and is not null-terminated, so bound the format by size.
++      ESP_LOGW(TAG, "Ignoring external wake word %.*s: model_hash is missing or malformed",
++               static_cast<int>(ww.id.size()), ww.id.c_str());
++      continue;
++    }
++    // The id has to fit a slot, which is what remembers the user's choice across a reboot.
++    if (ww.id.size() >= MAX_WAKE_WORD_ID_LENGTH) {
++      ESP_LOGW(TAG, "Ignoring external wake word %.*s: id is longer than %zu characters",
++               static_cast<int>(ww.id.size()), ww.id.c_str(), MAX_WAKE_WORD_ID_LENGTH - 1);
++      continue;
++    }
++    if (this->external_wake_words_cache_.size() >= MAX_EXTERNAL_WAKE_WORDS) {
++      ESP_LOGW(TAG, "Ignoring external wake word %.*s: already holding %zu", static_cast<int>(ww.id.size()),
++               ww.id.c_str(), MAX_EXTERNAL_WAKE_WORDS);
++      continue;
++    }
++    // Copy every StringRef into an owning string; the proto StringRefs point into the receive buffer and
++    // dangle once this handler returns.
++    CachedExternalWakeWord entry;
++    entry.id = ww.id.str();
++    entry.wake_word = ww.wake_word.str();
++    entry.trained_languages = ww.trained_languages;
++    entry.model_type = ww.model_type.str();
++    entry.model_size = ww.model_size;
++    entry.model_hash = ww.model_hash.str();
++    entry.url = ww.url.str();
++    ESP_LOGD(TAG, "Cached external wake word: %s (manifest: %s)", entry.id.c_str(), entry.url.c_str());
++    this->external_wake_words_cache_.push_back(std::move(entry));
++  }
++}
++
++void VoiceAssistant::remove_stale_runtime_models_() {
++  // Runtime models whose wake word HA no longer advertises are unloaded entirely, freeing the interpreter,
++  // arenas, and the PSRAM model buffer. The enabled preference is deliberately left alone: if HA ever
++  // advertises the wake word again, restore_runtime_models_ re-downloads it in the state the user left it.
++  for (const auto &id : this->micro_wake_word_->get_runtime_model_ids()) {
++    if (this->find_cached_wake_word_(id) == nullptr && !this->micro_wake_word_->remove_runtime_model(id)) {
++      // The inference task missed its pause handshake. The model stays loaded and keeps being advertised
++      // until the next request tries again, so say so rather than leaving the log silent about it.
++      ESP_LOGW(TAG, "Could not unload stale runtime model %s; retrying on the next configuration request", id.c_str());
++    }
++  }
++}
++
++void VoiceAssistant::restore_runtime_models_() {
++  for (size_t slot = 0; slot < RUNTIME_WAKE_WORD_SLOTS; slot++) {
++    const std::string id(this->runtime_wake_word_slots_.ids[slot]);
++    if (id.empty()) {
++      continue;
++    }
++    // Skip anything already loaded or already queued/downloading.
++    if (this->micro_wake_word_->get_model_by_id(id) != nullptr || this->is_wake_word_pending_(id)) {
++      continue;
++    }
++    const CachedExternalWakeWord *cached = this->find_cached_wake_word_(id);
++    if (cached == nullptr) {
++      // Not advertised at the moment. Keep the slot: the user has not changed their mind, and Home Assistant
++      // may offer the wake word again. claim_runtime_slot_ reuses the slot if something else needs one.
++      continue;
++    }
++
++    // Only re-download what the user had turned on.
++    bool enabled = false;
++    if (!this->runtime_slot_enabled_prefs_[slot].load(&enabled) || !enabled) {
++      continue;
++    }
++    ESP_LOGD(TAG, "Restoring runtime model %s", id.c_str());
++    this->model_download_queue_.push_back(*cached);
++    this->pending_active_wake_words_.push_back(id);
++  }
++
++  this->try_start_model_load_task_();
++}
++
++CachedExternalWakeWord *VoiceAssistant::find_cached_wake_word_(const std::string &id) {
++  for (auto &entry : this->external_wake_words_cache_) {
++    if (entry.id == id) {
++      return &entry;
++    }
++  }
++  return nullptr;
++}
++
++bool VoiceAssistant::is_wake_word_pending_(const std::string &id) const {
++  return std::find(this->pending_active_wake_words_.begin(), this->pending_active_wake_words_.end(), id) !=
++         this->pending_active_wake_words_.end();
++}
++
++void VoiceAssistant::erase_pending_wake_word_(const std::string &id) {
++  auto it = std::find(this->pending_active_wake_words_.begin(), this->pending_active_wake_words_.end(), id);
++  if (it != this->pending_active_wake_words_.end()) {
++    this->pending_active_wake_words_.erase(it);
++  }
++}
++
++const char *VoiceAssistant::runtime_slot_id_(size_t slot) {
++  // The leading underscore keeps these clear of a real wake word id, which Home Assistant takes from the stem
++  // of a file in its custom_wake_words directory.
++  static constexpr const char *slot_ids[RUNTIME_WAKE_WORD_SLOTS] = {"_ww_slot_0", "_ww_slot_1"};
++  return slot_ids[slot];
++}
++
++void VoiceAssistant::load_runtime_slots_() {
++  this->runtime_wake_word_slots_pref_ =
++      global_preferences->make_preference<RuntimeWakeWordSlots>(fnv1_hash("voice_assistant_ww_slots"));
++  for (size_t slot = 0; slot < RUNTIME_WAKE_WORD_SLOTS; slot++) {
++    this->runtime_slot_enabled_prefs_[slot] = global_preferences->make_preference<bool>(
++        micro_wake_word::WakeWordModel::enabled_preference_key(VoiceAssistant::runtime_slot_id_(slot)));
++  }
++  if (!this->runtime_wake_word_slots_pref_.load(&this->runtime_wake_word_slots_)) {
++    this->runtime_wake_word_slots_ = {};
++    return;
++  }
++  // A record written by another build could be missing its terminator; make every slot a safe C string.
++  for (auto &id : this->runtime_wake_word_slots_.ids) {
++    id[MAX_WAKE_WORD_ID_LENGTH - 1] = '\0';
++  }
++}
++
++void VoiceAssistant::save_runtime_slots_() {
++  this->runtime_wake_word_slots_pref_.save(&this->runtime_wake_word_slots_);
++}
++
++size_t VoiceAssistant::find_runtime_slot_(const std::string &id) const {
++  for (size_t slot = 0; slot < RUNTIME_WAKE_WORD_SLOTS; slot++) {
++    const char *slot_id = this->runtime_wake_word_slots_.ids[slot];
++    if (slot_id[0] != '\0' && id == slot_id) {
++      return slot;
++    }
++  }
++  return RUNTIME_WAKE_WORD_SLOTS;
++}
++
++size_t VoiceAssistant::claim_runtime_slot_(const std::string &id) {
++  size_t slot = this->find_runtime_slot_(id);
++  if (slot < RUNTIME_WAKE_WORD_SLOTS) {
++    this->set_runtime_slot_enabled_(slot, true);
++    return slot;  // Already has one.
++  }
++  for (size_t candidate = 0; candidate < RUNTIME_WAKE_WORD_SLOTS; candidate++) {
++    if (this->runtime_wake_word_slots_.ids[candidate][0] == '\0') {
++      slot = candidate;
++      break;
++    }
++  }
++  if (slot == RUNTIME_WAKE_WORD_SLOTS) {
++    // Both taken. Reuse one whose wake word Home Assistant no longer advertises: it can never be downloaded
++    // again, so holding the slot for it would lock the user out of choosing something that can.
++    for (size_t candidate = 0; candidate < RUNTIME_WAKE_WORD_SLOTS; candidate++) {
++      if (this->find_cached_wake_word_(this->runtime_wake_word_slots_.ids[candidate]) == nullptr) {
++        slot = candidate;
++        break;
++      }
++    }
++  }
++  if (slot == RUNTIME_WAKE_WORD_SLOTS) {
++    return slot;
++  }
++  std::strncpy(this->runtime_wake_word_slots_.ids[slot], id.c_str(), MAX_WAKE_WORD_ID_LENGTH - 1);
++  this->runtime_wake_word_slots_.ids[slot][MAX_WAKE_WORD_ID_LENGTH - 1] = '\0';
++  this->save_runtime_slots_();
++  // A slot is only ever claimed because Home Assistant asked for this wake word, so record that it is wanted
++  // now rather than when the download lands: a reboot mid-download must still restore the user's choice.
++  this->set_runtime_slot_enabled_(slot, true);
++  return slot;
++}
++
++void VoiceAssistant::set_runtime_slot_enabled_(size_t slot, bool enabled) {
++  this->runtime_slot_enabled_prefs_[slot].save(&enabled);
++}
++
++void VoiceAssistant::clear_runtime_slot_(size_t slot) {
++  if (slot >= RUNTIME_WAKE_WORD_SLOTS || this->runtime_wake_word_slots_.ids[slot][0] == '\0') {
++    return;
++  }
++  this->runtime_wake_word_slots_.ids[slot][0] = '\0';
++  this->save_runtime_slots_();
++}
++
++void VoiceAssistant::abandon_runtime_model_(const std::string &id) {
++  ESP_LOGW(TAG, "Giving up on wake word %s", id.c_str());
++  const size_t slot = this->find_runtime_slot_(id);
++  if (slot < RUNTIME_WAKE_WORD_SLOTS) {
++    // Persist the slot as off before releasing it, so a reboot does not restore a wake word that just failed
++    // to load, and Home Assistant's select reads as no wake word rather than one that is not running.
++    this->set_runtime_slot_enabled_(slot, false);
++    this->clear_runtime_slot_(slot);
++  }
++  this->erase_pending_wake_word_(id);
++  this->enable_fallback_model_();
++}
++
++void VoiceAssistant::enable_fallback_model_() {
++  for (auto *model : this->micro_wake_word_->get_wake_words()) {
++    if (model->is_enabled()) {
++      return;  // Something is still listening.
++    }
++  }
++  const std::vector<std::string> runtime_ids = this->micro_wake_word_->get_runtime_model_ids();
++  for (auto *model : this->micro_wake_word_->get_wake_words()) {
++    // Only a compiled-in model is a dependable fallback: a downloaded one can be unloaded again at any point.
++    if (std::find(runtime_ids.begin(), runtime_ids.end(), model->get_id()) != runtime_ids.end()) {
++      continue;
++    }
++    model->enable();
++    ESP_LOGW(TAG, "Falling back to wake word %s", model->get_id().c_str());
++    return;
++  }
++  ESP_LOGW(TAG, "No wake word is running: there is no compiled-in model to fall back to");
++}
++
++void VoiceAssistant::try_start_model_load_task_() {
++  if (this->http_request_ == nullptr || this->micro_wake_word_ == nullptr) {
++    return;
++  }
++  // One task at a time; nothing to do if it is already running or there is no queued work.
++  if (this->model_load_task_handle_ != nullptr || this->model_download_queue_.empty()) {
++    return;
++  }
++
++  // Drop queued entries that are already loaded (a repeated activation raced with an in-flight download).
++  auto &queue = this->model_download_queue_;
++  queue.erase(std::remove_if(queue.begin(), queue.end(),
++                             [this](const CachedExternalWakeWord &ww) {
++                               return this->micro_wake_word_->get_model_by_id(ww.id) != nullptr;
++                             }),
++              queue.end());
++  if (queue.empty()) {
++    return;
++  }
++
++  auto *params = new ModelLoadTaskParams{this, std::move(this->model_download_queue_),
++                                         this->micro_wake_word_->get_features_step_size()};
++  this->model_download_queue_.clear();  // moved-from vector: make it definitively empty
++
++  BaseType_t result = xTaskCreate(VoiceAssistant::model_load_task, "model_load", MODEL_LOAD_TASK_STACK_SIZE, params, 1,
++                                  &this->model_load_task_handle_);
++
++  if (result != pdPASS || this->model_load_task_handle_ == nullptr) {
++    ESP_LOGE(TAG, "Failed to create model load task");
++    this->model_load_task_handle_ = nullptr;
++    // We're on the main loop: do the failure bookkeeping inline for every queued model.
++    for (const auto &cached_ww : params->models_to_load) {
++      this->abandon_runtime_model_(cached_ww.id);
++    }
++    delete params;
++    return;
++  }
++}
++
++void VoiceAssistant::model_load_task(void *params) {
++  ModelLoadTaskParams *task_params = static_cast<ModelLoadTaskParams *>(params);
++  VoiceAssistant *this_va = task_params->voice_assistant;
++  const uint8_t features_step_size = task_params->features_step_size;
++
++  ESP_LOGD(TAG, "Model load task started for %zu model(s)", task_params->models_to_load.size());
++
++  for (const auto &cached_ww : task_params->models_to_load) {
++    // Copy everything the handoffs need out of cached_ww up front. cached_ww is owned by task_params (freed
++    // when this task exits), so no deferred lambda may capture it by reference.
++    const std::string id = cached_ww.id;
++    ESP_LOGD(TAG, "Processing model: %s", id.c_str());
++
++    // Shared failure step, run on the main loop: release the slot and fall back to a compiled-in wake word.
++    auto fail = [this_va, id]() { this_va->defer([this_va, id]() { this_va->abandon_runtime_model_(id); }); };
++
++    // 1. Download the manifest.
++    auto manifest_container = this_va->http_request_->get(cached_ww.url);
++    if (!manifest_container || manifest_container->status_code != 200) {
++      ESP_LOGW(TAG, "Failed to download manifest for %s from %s", id.c_str(), cached_ww.url.c_str());
++      if (manifest_container) {
++        manifest_container->end();
++      }
++      fail();
++      continue;
++    }
++    // A chunked response carries no usable content length: ESP-IDF reports 0 and Arduino reports SIZE_MAX.
++    // Read up to the cap in that case and rely on get_bytes_read() below for the size that actually arrived.
++    const size_t manifest_length = manifest_container->content_length;
++    const bool manifest_length_known = manifest_length != 0 && manifest_length != SIZE_MAX;
++    if (manifest_length_known && manifest_length > MAX_MANIFEST_SIZE) {
++      ESP_LOGW(TAG, "Manifest for %s is larger than %zu bytes", id.c_str(), MAX_MANIFEST_SIZE);
++      manifest_container->end();
++      fail();
++      continue;
++    }
++    const size_t manifest_size = manifest_length_known ? manifest_length : MAX_MANIFEST_SIZE;
++    std::string manifest_str;
++    manifest_str.resize(manifest_size);
++    auto manifest_read =
++        http_read_fully_off_loop(manifest_container.get(), reinterpret_cast<uint8_t *>(manifest_str.data()),
++                                 manifest_size, MODEL_DOWNLOAD_CHUNK_SIZE, this_va->http_request_->get_timeout());
++    size_t manifest_bytes = manifest_container->get_bytes_read();
++    manifest_container->end();
++    if (manifest_read.status != http_request::HttpReadStatus::OK || manifest_bytes == 0) {
++      ESP_LOGW(TAG, "Failed to read manifest for %s", id.c_str());
++      fail();
++      continue;
++    }
++    manifest_str.resize(manifest_bytes);  // trim to what actually arrived
++
++    // 2. Parse the manifest.
++    std::string model_url;
++    std::string wake_word;
++    float probability_cutoff = 0.0f;
++    uint32_t sliding_window_size = 0;
++    uint32_t tensor_arena_size = 0;
++    int manifest_feature_step_size = -1;
++    bool parse_success = json::parse_json(manifest_str, [&](JsonObject root) -> bool {
++      if (!root["model"].is<const char *>() || !root["wake_word"].is<const char *>() ||
++          !root["micro"].is<JsonObject>()) {
++        ESP_LOGE(TAG, "Manifest does not contain required fields");
++        return false;
++      }
++      model_url = root["model"].as<std::string>();
++      wake_word = root["wake_word"].as<std::string>();
++
++      JsonObject micro = root["micro"];
++      if (!micro["probability_cutoff"].is<float>() || !micro["sliding_window_size"].is<uint32_t>() ||
++          !micro["tensor_arena_size"].is<uint32_t>() || !micro["feature_step_size"].is<int>()) {
++        ESP_LOGE(TAG, "Manifest micro section does not contain required fields");
++        return false;
++      }
++      probability_cutoff = micro["probability_cutoff"];
++      sliding_window_size = micro["sliding_window_size"];
++      tensor_arena_size = micro["tensor_arena_size"];
++      manifest_feature_step_size = micro["feature_step_size"];
++      return true;
++    });
++    if (!parse_success) {
++      ESP_LOGW(TAG, "Failed to parse manifest JSON for %s", id.c_str());
++      fail();
++      continue;
++    }
++
++    // A model trained with a different feature step size would silently produce garbage inferences.
++    if (manifest_feature_step_size != static_cast<int>(features_step_size)) {
++      ESP_LOGE(TAG, "Model %s feature step size %d does not match device's %u; rejecting", id.c_str(),
++               manifest_feature_step_size, features_step_size);
++      fail();
++      continue;
++    }
++
++    // Validate model hyper-parameters for sanity: a probability cutoff outside [0, 1] overflows the
++    // uint8_t quantization, a zero sliding window divides by zero when averaging, and an
++    // out-of-range arena could fail to allocate memory.
++    if (probability_cutoff < 0.0f || probability_cutoff > 1.0f || sliding_window_size == 0 ||
++        sliding_window_size > MAX_SLIDING_WINDOW_SIZE || tensor_arena_size == 0 ||
++        tensor_arena_size > MAX_TENSOR_ARENA_SIZE) {
++      ESP_LOGE(TAG, "Model %s has out-of-range parameters (cutoff %.3f, window %" PRIu32 ", arena %" PRIu32 ")",
++               id.c_str(), probability_cutoff, sliding_window_size, tensor_arena_size);
++      fail();
++      continue;
++    }
++
++    // 3. Resolve a relative "model" filename against the manifest URL; absolute URLs are used as-is.
++    if (!model_url.starts_with("http://") && !model_url.starts_with("https://")) {
++      size_t slash_pos = cached_ww.url.find_last_of('/');
++      if (slash_pos != std::string::npos) {
++        // Prepend in place: building the prefix separately would allocate two temporary strings.
++        model_url.insert(0, cached_ww.url, 0, slash_pos + 1);
++      }
++    }
++    ESP_LOGD(TAG, "Resolved model URL for %s: %s", id.c_str(), model_url.c_str());
++
++    // 4. Download the model.
++    auto container = this_va->http_request_->get(model_url);
++    if (!container || container->status_code != 200) {
++      ESP_LOGW(TAG, "Failed to connect to model URL for %s", id.c_str());
++      if (container) {
++        container->end();
++      }
++      fail();
++      continue;
++    }
++    // Bound the read by the size Home Assistant advertised. A chunked response carries no usable content
++    // length (0 on ESP-IDF, SIZE_MAX on Arduino), so it cannot size the buffer on its own.
++    const size_t content_length = container->content_length;
++    const bool content_length_known = content_length != 0 && content_length != SIZE_MAX;
++    size_t model_size = cached_ww.model_size;
++    if (model_size == 0) {
++      // Home Assistant advertised no size, so the content length is all we have to go on.
++      model_size = content_length_known ? content_length : 0;
++    } else if (content_length_known && content_length != model_size) {
++      ESP_LOGW(TAG, "Model %s content length %zu disagrees with the advertised %" PRIu32 " (SHA256 is authoritative)",
++               id.c_str(), content_length, cached_ww.model_size);
++    }
++    if (model_size == 0) {
++      ESP_LOGW(TAG, "Model %s has no known size", id.c_str());
++      container->end();
++      fail();
++      continue;
++    }
++    auto model_data = std::make_shared<micro_wake_word::ModelData>();
++    if (!model_data->allocate(model_size)) {
++      ESP_LOGW(TAG, "Failed to allocate %zu bytes for model %s", model_size, id.c_str());
++      container->end();
++      fail();
++      continue;
++    }
++    auto model_read = http_read_fully_off_loop(container.get(), model_data->get_write_pointer(), model_size,
++                                               MODEL_DOWNLOAD_CHUNK_SIZE, this_va->http_request_->get_timeout());
++    size_t model_bytes = container->get_bytes_read();
++    container->end();
++    if (model_read.status != http_request::HttpReadStatus::OK || model_bytes != model_size) {
++      ESP_LOGW(TAG, "Failed to read model %s (%zu of %zu bytes)", id.c_str(), model_bytes, model_size);
++      fail();
++      continue;
++    }
++
++    // 5. Verify the SHA256 (static helper: never touches VA state, keeps the hasher in one stack frame).
++    if (!verify_model_sha256(model_data->get_write_pointer(), model_size, cached_ww.model_hash)) {
++      ESP_LOGW(TAG, "SHA256 validation failed for model %s", id.c_str());
++      fail();
++      continue;
++    }
++
++    // 6. Validate the TFLite header.
++    if (!model_data->validate_and_mark_ready()) {
++      ESP_LOGW(TAG, "TFLite validation failed for model %s", id.c_str());
++      fail();
++      continue;
++    }
++
++    // 7. Hand off to the main loop. Every capture is by value (strings, POD, the shared_ptr).
++    ESP_LOGI(TAG, "Loaded model %s (%zu bytes); handing off to micro_wake_word", id.c_str(), model_size);
++    const std::string wake_word_copy = wake_word;
++    const std::vector<std::string> trained_languages = cached_ww.trained_languages;
++    const uint8_t quantized_cutoff = static_cast<uint8_t>(probability_cutoff * 255);
++    const size_t window = sliding_window_size;
++    const size_t arena = tensor_arena_size;
++    this_va->defer([this_va, id, wake_word_copy, trained_languages, model_data, quantized_cutoff, window, arena]() {
++      // The world may have changed while the download was in flight; re-check against current main-loop state.
++      if (this_va->find_cached_wake_word_(id) == nullptr) {
++        // HA stopped advertising this wake word: discard the download. The model buffer is freed when the
++        // last shared_ptr reference (this lambda's capture) drops.
++        ESP_LOGW(TAG, "Discarding downloaded model %s: no longer advertised", id.c_str());
++        this_va->erase_pending_wake_word_(id);
++        return;
++      }
++      if (this_va->micro_wake_word_->get_model_by_id(id) != nullptr) {
++        // A duplicate download slipped through (an earlier pass already added the model, e.g. a config
++        // change re-queued it while it was in flight). Benign: leave the existing model enabled. Check
++        // before building the model, because a WakeWordModel claims a preference backend that is never
++        // freed, so a model built only to be rejected costs internal RAM permanently.
++        ESP_LOGD(TAG, "Discarding downloaded model %s: already loaded", id.c_str());
++        this_va->erase_pending_wake_word_(id);
++        return;
++      }
++
++      // A set_configuration while the download was in flight may have withdrawn the activation request.
++      const bool still_wanted = this_va->is_wake_word_pending_(id);
++
++      const size_t slot = this_va->find_runtime_slot_(id);
++      if (slot >= RUNTIME_WAKE_WORD_SLOTS) {
++        // The slot was released while the download was in flight, so there is nowhere to record the model's
++        // enabled state. Discard rather than loading a model whose state cannot survive a reboot.
++        ESP_LOGW(TAG, "Discarding downloaded model %s: its slot was released", id.c_str());
++        this_va->erase_pending_wake_word_(id);
++        return;
++      }
++
++      auto model = make_unique<micro_wake_word::WakeWordModel>(
++          id, model_data, quantized_cutoff, window, wake_word_copy, trained_languages, arena,
++          micro_wake_word::WakeWordModel::enabled_preference_key(VoiceAssistant::runtime_slot_id_(slot)));
++      auto *raw = model.get();
++      if (!this_va->micro_wake_word_->add_runtime_model(std::move(model))) {
++        // The id was free a moment ago and this is the main loop, so a duplicate is no longer possible. What
++        // is left is the inference task missing its 500 ms pause handshake.
++        this_va->abandon_runtime_model_(id);
++        return;
++      }
++      if (still_wanted) {
++        raw->enable();  // persists pref = true via the unified path
++        ESP_LOGI(TAG, "Enabled runtime model %s", id.c_str());
++      } else {
++        // Deactivated while downloading: keep the model loaded for instant re-enable, but leave it off.
++        raw->disable();  // persists pref = false
++        ESP_LOGI(TAG, "Loaded runtime model %s (left disabled: activation was withdrawn)", id.c_str());
++      }
++      this_va->erase_pending_wake_word_(id);
++    });
++  }
++
++  ESP_LOGD(TAG, "Model load task completed");
++
++  // Drain anything queued while the task was busy, then let the next request start a fresh task. Deleting
++  // task_params before these deferred lambdas run is safe because every capture above is by value.
++  this_va->defer([this_va]() {
++    this_va->model_load_task_handle_ = nullptr;
++    this_va->try_start_model_load_task_();
++  });
++
++  delete task_params;
++  vTaskDelete(nullptr);
++}
++#endif  // USE_MICRO_WAKE_WORD && USE_VOICE_ASSISTANT_RUNTIME_MODEL
++
+ VoiceAssistant *global_voice_assistant = nullptr;  // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
+ 
+ }  // namespace esphome::voice_assistant
+diff --git a/esphome/components/voice_assistant/voice_assistant.h b/esphome/components/voice_assistant/voice_assistant.h
+index c4b1700ba..0a7219766 100644
+--- a/esphome/components/voice_assistant/voice_assistant.h
++++ b/esphome/components/voice_assistant/voice_assistant.h
+@@ -7,6 +7,7 @@
+ #include "esphome/core/automation.h"
+ #include "esphome/core/component.h"
+ #include "esphome/core/helpers.h"
++#include "esphome/core/preferences.h"
+ 
+ #include "esphome/components/api/api_connection.h"
+ #include "esphome/components/audio/audio_transfer_buffer.h"
+@@ -18,6 +19,11 @@
+ #endif
+ #ifdef USE_MICRO_WAKE_WORD
+ #include "esphome/components/micro_wake_word/micro_wake_word.h"
++#ifdef USE_VOICE_ASSISTANT_RUNTIME_MODEL
++#include "esphome/components/http_request/http_request.h"
++#include <freertos/FreeRTOS.h>
++#include <freertos/task.h>
++#endif
+ #endif
+ #ifdef USE_SPEAKER
+ #include "esphome/components/speaker/speaker.h"
+@@ -25,6 +31,7 @@
+ #include "esphome/components/socket/socket.h"
+ 
+ #include <span>
++#include <string>
+ #include <vector>
+ 
+ namespace esphome::voice_assistant {
+@@ -115,6 +122,30 @@ enum class MediaPlayerResponseState : uint8_t {
+ };
+ #endif
+ 
++#if defined(USE_MICRO_WAKE_WORD) && defined(USE_VOICE_ASSISTANT_RUNTIME_MODEL)
++class VoiceAssistant;
++
++// Owning copy of VoiceAssistantExternalWakeWord. The protobuf message uses StringRef
++// which points into the receive buffer and becomes dangling once the API handler returns,
++// so any data that needs to outlive the handler (cache, async task) is copied into this struct.
++struct CachedExternalWakeWord {
++  std::string id;
++  std::string wake_word;
++  std::vector<std::string> trained_languages;
++  std::string model_type;
++  uint32_t model_size{0};
++  std::string model_hash;
++  std::string url;
++};
++
++struct ModelLoadTaskParams {
++  VoiceAssistant *voice_assistant;
++  std::vector<CachedExternalWakeWord> models_to_load;
++  // Captured at launch so the task never has to call back into micro_wake_word to validate manifests.
++  uint8_t features_step_size;
++};
++#endif
++
+ class VoiceAssistant final : public Component {
+  public:
+   VoiceAssistant();
+@@ -130,6 +161,9 @@ class VoiceAssistant final : public Component {
+   void set_microphone_source2(microphone::MicrophoneSource *mic_source2) { this->mic_source2_ = mic_source2; }
+ #ifdef USE_MICRO_WAKE_WORD
+   void set_micro_wake_word(micro_wake_word::MicroWakeWord *mww) { this->micro_wake_word_ = mww; }
++#ifdef USE_VOICE_ASSISTANT_RUNTIME_MODEL
++  void set_http_request(http_request::HttpRequestComponent *http_request) { this->http_request_ = http_request; }
++#endif
+ #endif
+ #ifdef USE_SPEAKER
+   void set_speaker(speaker::Speaker *speaker) {
+@@ -191,7 +225,7 @@ class VoiceAssistant final : public Component {
+   void on_timer_event(const api::VoiceAssistantTimerEventResponse &msg);
+   void on_announce(const api::VoiceAssistantAnnounceRequest &msg);
+   void on_set_configuration(const std::vector<std::string> &active_wake_words);
+-  const Configuration &get_configuration();
++  const Configuration &get_configuration(const std::vector<api::VoiceAssistantExternalWakeWord> &external_wake_words);
+ 
+   bool is_running() const { return this->state_ != State::IDLE; }
+   void set_continuous(bool continuous) { this->continuous_ = continuous; }
+@@ -375,6 +409,79 @@ class VoiceAssistant final : public Component {
+ 
+ #ifdef USE_MICRO_WAKE_WORD
+   micro_wake_word::MicroWakeWord *micro_wake_word_{nullptr};
++#ifdef USE_VOICE_ASSISTANT_RUNTIME_MODEL
++  // Used from the background download task, not just the main loop, so that a download never blocks the loop.
++  http_request::HttpRequestComponent *http_request_{nullptr};
++
++  /* Runtime model management. Everything below is touched only on the main loop, except model_load_task (the
++     background task body), which reads http_request_ off the loop and hands results back via defer() with
++     everything captured by value. */
++
++  // External wake words advertised by Home Assistant, rebuilt from each configuration request so stale
++  // entries drop out. Ownership of a loaded model itself lives in the WakeWordModel (micro_wake_word owns it).
++  std::vector<CachedExternalWakeWord> external_wake_words_cache_;
++  // Wake word IDs HA asked us to activate but whose model isn't loaded yet. Reported as active in
++  // get_configuration so HA's UI reflects the request immediately; entries clear on load success or failure.
++  std::vector<std::string> pending_active_wake_words_;
++  // Models the download task should fetch next. Filled on the main loop, handed to the task by std::move.
++  std::vector<CachedExternalWakeWord> model_download_queue_;
++
++  void cache_external_wake_words_(const std::vector<api::VoiceAssistantExternalWakeWord> &wake_words);
++  // Unloads runtime models whose wake word is no longer in the cache, freeing their memory.
++  void remove_stale_runtime_models_();
++  void restore_runtime_models_();
++  CachedExternalWakeWord *find_cached_wake_word_(const std::string &id);
++  bool is_wake_word_pending_(const std::string &id) const;
++  void erase_pending_wake_word_(const std::string &id);
++
++  /* Runtime wake words occupy a fixed set of slots. Home Assistant shows exactly two wake word select
++     entities, so no more than two can ever be chosen, and reserving a slot per choice keeps the persisted
++     key space fixed at compile time. Keying the enabled flag off the wake word id instead would leave one
++     preference behind for every id Home Assistant has ever advertised, with nothing able to reclaim them.
++     The slot holds the id it was given; the enabled flag lives under the slot's own synthetic id and is
++     written by WakeWordModel::enable()/disable() like any other model's. */
++  static constexpr size_t RUNTIME_WAKE_WORD_SLOTS = 2;
++  // Longest wake word id a slot can hold, including the terminator. Home Assistant builds the id from a
++  // filename stem, so it is not otherwise bounded; longer ids are rejected when the cache is built.
++  static constexpr size_t MAX_WAKE_WORD_ID_LENGTH = 64;
++  // Persisted as one fixed-size record. An empty string means the slot is free.
++  struct RuntimeWakeWordSlots {
++    char ids[RUNTIME_WAKE_WORD_SLOTS][MAX_WAKE_WORD_ID_LENGTH];
++  };
++
++  // Synthetic id naming a slot. Only ever hashed into a preference key, never shown to Home Assistant.
++  static const char *runtime_slot_id_(size_t slot);
++
++  RuntimeWakeWordSlots runtime_wake_word_slots_{};
++  ESPPreferenceObject runtime_wake_word_slots_pref_;
++  // One long-lived preference per slot for its enabled flag. Held rather than made on demand because
++  // ESPPreferenceObject never releases the backend it allocates, so making one per call would leak.
++  ESPPreferenceObject runtime_slot_enabled_prefs_[RUNTIME_WAKE_WORD_SLOTS];
++
++  // Reads the slot record. Called once from setup(), before any request can consult it.
++  void load_runtime_slots_();
++  void save_runtime_slots_();
++  // Slot holding this wake word, or RUNTIME_WAKE_WORD_SLOTS if no slot does.
++  size_t find_runtime_slot_(const std::string &id) const;
++  // Slot for this wake word: its own if it has one, else a free slot, else one whose wake word Home Assistant
++  // no longer advertises. Returns RUNTIME_WAKE_WORD_SLOTS when all slots are in use.
++  size_t claim_runtime_slot_(const std::string &id);
++  void clear_runtime_slot_(size_t slot);
++  // Writes the slot's enabled flag, the same one WakeWordModel::enable()/disable() keeps for a loaded model.
++  void set_runtime_slot_enabled_(size_t slot, bool enabled);
++  // Gives up on a model that could not be loaded: releases its slot, persists the slot as off so Home
++  // Assistant's select shows the wake word is not running, and falls back.
++  void abandon_runtime_model_(const std::string &id);
++  // Turns on the first compiled-in wake word if nothing is listening any more. A device with no compiled-in
++  // models simply runs no wake word until one is chosen that loads, which is a valid configuration.
++  void enable_fallback_model_();
++
++  // Starts the background download task if work is queued and no task is already running.
++  void try_start_model_load_task_();
++  // FreeRTOS task body: downloads and validates queued models, handing each off to the main loop via defer().
++  static void model_load_task(void *params);
++  TaskHandle_t model_load_task_handle_{nullptr};
++#endif
+ #endif
+ 
+ #ifdef USE_VOICE_ASSISTANT_WAKE_WORD_AUDIO
+diff --git a/esphome/core/defines.h b/esphome/core/defines.h
+index ad129a72d..8828c766a 100644
+--- a/esphome/core/defines.h
++++ b/esphome/core/defines.h
+@@ -730,6 +730,7 @@
+ #define USE_SPI_SOFTWARE
+ #define USE_SPI_PSRAM_DMA
+ #define USE_VOICE_ASSISTANT
++#define USE_VOICE_ASSISTANT_RUNTIME_MODEL
+ #ifndef USE_HOST
+ #define USE_WEBSERVER
+ #define USE_WEBSERVER_AUTH
+diff --git a/tests/components/voice_assistant/test-runtime-models.esp32-idf.yaml b/tests/components/voice_assistant/test-runtime-models.esp32-idf.yaml
+new file mode 100644
+index 000000000..0da2fd809
+--- /dev/null
++++ b/tests/components/voice_assistant/test-runtime-models.esp32-idf.yaml
+@@ -0,0 +1,47 @@
++substitutions:
++  i2s_din_pin: GPIO34
++  i2s_dout_pin: GPIO32
++
++packages:
++  i2s_audio: !include ../../test_build_components/common/i2s_audio/esp32-idf.yaml
++
++wifi:
++  ssid: MySSID
++  password: password1
++
++api:
++
++http_request:
++  id: model_http_request
++  verify_ssl: false
++
++micro_wake_word:
++  id: mww_id
++  microphone: va_mic_id_external
++  # Empty models list: exercises the optional-models path. Wake words arrive at runtime from Home Assistant.
++  models: []
++
++microphone:
++  - platform: i2s_audio
++    id: va_mic_id_external
++    i2s_audio_id: i2s_audio_bus
++    i2s_din_pin: ${i2s_din_pin}
++    adc_type: external
++    pdm: false
++
++speaker:
++  - platform: i2s_audio
++    id: va_speaker_id
++    i2s_audio_id: i2s_audio_bus
++    dac_type: external
++    i2s_dout_pin: ${i2s_dout_pin}
++
++voice_assistant:
++  microphone:
++    microphone: va_mic_id_external
++    gain_factor: 4
++    channels: 0
++  speaker: va_speaker_id
++  micro_wake_word: mww_id
++  http_request_id: model_http_request
++  conversation_timeout: 60s
+diff --git a/tests/unit_tests/components/voice_assistant/test_init.py b/tests/unit_tests/components/voice_assistant/test_init.py
+new file mode 100644
+index 000000000..631de2985
+--- /dev/null
++++ b/tests/unit_tests/components/voice_assistant/test_init.py
+@@ -0,0 +1,44 @@
++"""Tests for the voice_assistant runtime model loading configuration."""
++
++import pytest
++
++from esphome.components import voice_assistant as va
++from esphome.components.http_request import CONF_HTTP_REQUEST_ID
++import esphome.config_validation as cv
++
++
++def test_auto_load_without_http_request_id() -> None:
++    """Devices that do not download models pull in nothing extra."""
++    assert va.AUTO_LOAD({}) == ["audio", "ring_buffer", "socket"]
++
++
++def test_auto_load_with_http_request_id() -> None:
++    """Downloading models needs sha256 to verify them and json to parse manifests."""
++    auto_load = va.AUTO_LOAD({CONF_HTTP_REQUEST_ID: "http_request_component"})
++    assert "sha256" in auto_load
++    assert "json" in auto_load
++
++
++def test_auto_load_with_no_config() -> None:
++    """AUTO_LOAD is also called with an empty config while the schema is being built."""
++    assert va.AUTO_LOAD(None) == ["audio", "ring_buffer", "socket"]
++
++
++def test_runtime_model_validate_requires_micro_wake_word() -> None:
++    """http_request_id is only useful alongside micro_wake_word, which runs the models."""
++    with pytest.raises(cv.Invalid, match=va.CONF_MICRO_WAKE_WORD):
++        va._runtime_model_validate({CONF_HTTP_REQUEST_ID: "http_request_component"})
++
++
++def test_runtime_model_validate_accepts_both() -> None:
++    config = {
++        CONF_HTTP_REQUEST_ID: "http_request_component",
++        va.CONF_MICRO_WAKE_WORD: "mww_component",
++    }
++    assert va._runtime_model_validate(config) is config
++
++
++def test_runtime_model_validate_accepts_neither() -> None:
++    """micro_wake_word alone stays valid; it just cannot download new models."""
++    config = {va.CONF_MICRO_WAKE_WORD: "mww_component"}
++    assert va._runtime_model_validate(config) is config

@@ -1,0 +1,215 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Wake word library",
+        "description": "Adds wake words to Home Assistant Voice Preview Edition.",
+        "submit": "Continue"
+      }
+    }
+  },
+  "config_subentries": {
+    "wake_word": {
+      "entry_type": "Wake word",
+      "initiate_flow": {
+        "user": "Add wake word",
+        "reconfigure": "Change"
+      },
+      "step": {
+        "user": {
+          "title": "Add to your library",
+          "data": {
+            "model": "Wake word"
+          },
+          "submit": "Next"
+        },
+        "link": {
+          "title": "Custom via URL",
+          "description": "Only use wake words from people you trust. A bad one can miss you, or wake by mistake and send what it hears to your assistant.",
+          "data": {
+            "url": "Link"
+          },
+          "data_description": {
+            "url": "To a microWakeWord .json or .tflite file, or a GitHub repository with one wake word in it."
+          },
+          "submit": "Next"
+        },
+        "upload": {
+          "title": "Upload your own",
+          "description": "Only the model is kept, and any names to label it with. Recordings in a zip are ignored.",
+          "data": {
+            "file": "A .zip or .tflite file"
+          },
+          "data_description": {
+            "file": "If you have a .json settings file too, zip them together."
+          },
+          "submit": "Next"
+        },
+        "name": {
+          "title": "What do you say to wake it?",
+          "data": {
+            "wake_word": "Wake word"
+          },
+          "submit": "Next"
+        },
+        "devices": {
+          "title": "Which devices should use it?",
+          "description": "\"{wake_word}\" is ready to add to your library. Each device listens for one wake word at a time, so the ones you tick switch to it now.\n\nTo change this later, go to the device's page.",
+          "data": {
+            "devices": "Use it on"
+          },
+          "submit": "Add"
+        },
+        "firmware": {
+          "title": "New firmware needed",
+          "description": "The official firmware can't load new wake words yet. This installs an unofficial version that can on: **{devices}**. You only do it once.\n\n- **It takes about a minute per device.** Don't unplug anything until it's done.\n- **Your Wi-Fi and settings stay.**\n- **You can undo it** with **Go back to official firmware** in Wake word library.\n- **It's unlikely to go wrong.** If it does, you may need a USB cable to fix it.",
+          "menu_options": {
+            "install_official": "Install the firmware",
+            "skip_official": "Not now"
+          }
+        },
+        "customised": {
+          "title": "{device} runs your own firmware",
+          "description": "It can't load new wake words yet. You can [add a few lines to it]({help_url}), or replace it with our simple one.",
+          "menu_options": {
+            "keep": "Keep my firmware",
+            "replace": "Replace it, and lose my changes"
+          }
+        },
+        "replace": {
+          "title": "Replace the firmware on {device}?",
+          "description": "**This wipes the customised firmware on {device}.**\n\n- **You lose every change you made to it.** Ours only adds wake word loading to the official firmware.\n- **We can't put yours back.** Make sure you have your own copy first. **Go back to official firmware** only installs the official one.\n- **It may drop off your Wi-Fi.** If your Wi-Fi details are built into your firmware, they go with it. It then tries the Wi-Fi it was first set up with, if it still has that. Otherwise you have to set up its Wi-Fi again, over Bluetooth or USB.\n- **Home Assistant may stop talking to it** until you confirm a change to its encryption, if the key is built into your firmware.\n- **It's unlikely to go wrong.** If it does, you may need a USB cable to fix it.",
+          "data": {
+            "confirm": "I have a copy of my firmware, and I want to replace it"
+          },
+          "submit": "Replace"
+        },
+        "reconfigure": {
+          "title": "\"{wake_word}\"",
+          "description": "To choose which wake word a device uses, go to its page and change **Wake word**:\n\n{devices}",
+          "data": {
+            "sureness": "Threshold"
+          },
+          "data_description": {
+            "sureness": "Lower it if it misses you. Raise it if it wakes by mistake. It started at {original}%."
+          },
+          "submit": "Save"
+        }
+      },
+      "progress": {
+        "install": "Installing firmware on {devices}. Allow about a minute per device, and don't unplug anything until it's done.",
+        "restart": "Restarting {device} and getting it ready. This usually takes less than a minute.",
+        "switch": "Switching to \"{wake_word}\". This takes about 15 seconds."
+      },
+      "create_entry": {
+        "ready": "Now listening for \"{wake_word}\": {ready}.\n\n{notes}",
+        "waiting": "\"{wake_word}\" is in your library, but isn't in use yet.\n\n{notes}",
+        "added": "\"{wake_word}\" is in your library. To use it, choose it under **Wake word** on a device's page.\n\n{notes}",
+        "restart_needed": "Restart Home Assistant. Then choose \"{wake_word}\" under **Wake word** on each device's page."
+      },
+      "abort": {
+        "ready": "Now listening for \"{wake_word}\": {ready}.\n\n{notes}",
+        "waiting": "\"{wake_word}\" isn't in use yet.\n\n{notes}",
+        "not_used": "\"{wake_word}\" isn't in use.\n\n{notes}",
+        "not_loaded": "Wake word library isn't running. Check it for errors, then try again.",
+        "no_satellites": "No voice devices found. Set one up with the ESPHome integration first.",
+        "files_gone": "This wake word's files are missing. Delete it, then add it again.",
+        "added": "\"{wake_word}\" is still in your library.\n\n{notes}",
+        "saved": "Saved.",
+        "built_in": "\"{wake_word}\" is built in, so there's nothing to set up here.\n\nTo choose which wake word a device uses, go to its page and change **Wake word**:\n\n{devices}"
+      },
+      "error": {
+        "cannot_download": "Couldn't download it, so nothing has changed. It may not be online yet, or the link may be wrong. Check your internet connection, then try again.",
+        "not_https": "The link must start with https://.",
+        "no_wake_word_in_repository": "That repository doesn't have exactly one wake word in a custom_wake_words folder. Link to its .json or .tflite file instead.",
+        "not_a_manifest": "That isn't a microWakeWord .json or .tflite file.",
+        "wrong_type": "That's for a different kind of device. It needs to be a version 2 microWakeWord model.",
+        "wrong_step": "That model expects audio in a form these devices don't make.",
+        "bad_settings": "The .json file has missing or impossible settings.",
+        "not_tflite": "The model isn't a TensorFlow Lite file.",
+        "too_big": "The file is too big to be a wake word.",
+        "damaged": "The model is damaged.",
+        "unsupported_operator": "The model uses features these devices don't have.",
+        "wrong_shape": "That's a TensorFlow Lite model, but not a wake word.",
+        "changed": "The file isn't the one we checked, so nothing has changed. There may be a newer version of Wake word library.",
+        "not_a_model_file": "Upload a .zip or .tflite file.",
+        "bad_zip": "That zip can't be read. Try downloading it again.",
+        "no_model_in_zip": "There's no model in that zip.",
+        "several_models": "There's more than one model in that zip. Upload one at a time.",
+        "upload_again": "The upload was lost. Choose the file again.",
+        "confirm_first": "Nothing has changed. Turn on the switch if you want to replace your firmware.",
+        "version_1": "This looks like an older version 1 model, which these devices can't hear with. You need a version 2 one.",
+        "several_settings": "There's more than one .json file in that zip that could go with the model. Leave only the right one.",
+        "bad_name": "Enter up to 60 characters."
+      }
+    },
+    "official_firmware": {
+      "entry_type": "Official firmware",
+      "initiate_flow": {
+        "user": "Go back to official firmware"
+      },
+      "step": {
+        "user": {
+          "title": "Go back to official firmware",
+          "description": "This installs the current official release on the devices you pick, one at a time. It may not be the exact version they had before.\n\nAdded wake words stop working on them. They go back to a built-in one. Wi-Fi and settings stay. Allow about a minute per device, and don't unplug anything until it's done.\n\nFirmware now:\n{firmware}",
+          "data": {
+            "devices": "Go back on"
+          },
+          "submit": "Install official firmware"
+        }
+      },
+      "progress": {
+        "go_back": "Installing official firmware on {devices}. Allow about a minute per device, and don't unplug anything until it's done.",
+        "restart": "Restarting {device} and getting it ready. This usually takes less than a minute."
+      },
+      "abort": {
+        "not_loaded": "Wake word library isn't running. Check it for errors, then try again.",
+        "nothing_to_undo": "None of your devices that are online have our firmware, so there's nothing to undo.\n\n{firmware}",
+        "restored": "Back on official firmware: {devices}.\n\n{notes}",
+        "install_failed": "No device went back to official firmware.\n\n{notes}\n\nIf one doesn't come back within a few minutes, unplug it and plug it in again."
+      },
+      "error": {
+        "pick_one": "Pick at least one device."
+      }
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Go back to official firmware",
+        "description": "This installs the current official release on the devices you pick, one at a time. It may not be the exact version they had before.\n\nAdded wake words stop working on them. They go back to a built-in one. Wi-Fi and settings stay. Allow about a minute per device, and don't unplug anything until it's done.\n\nFirmware now:\n{firmware}",
+        "data": {
+          "devices": "Go back on"
+        },
+        "submit": "Install official firmware"
+      }
+    },
+    "progress": {
+      "go_back": "Installing official firmware on {devices}. Allow about a minute per device, and don't unplug anything until it's done.",
+      "restart": "Restarting {device} and getting it ready. This usually takes less than a minute."
+    },
+    "abort": {
+      "not_loaded": "Wake word library isn't running. Check it for errors, then try again.",
+      "nothing_to_undo": "None of your devices that are online have our firmware, so there's nothing to undo.\n\n{firmware}",
+      "restored": "Back on official firmware: {devices}.\n\n{notes}",
+      "install_failed": "No device went back to official firmware.\n\n{notes}\n\nIf one doesn't come back within a few minutes, unplug it and plug it in again."
+    },
+    "error": {
+      "pick_one": "Pick at least one device."
+    }
+  },
+  "selector": {
+    "model": {
+      "options": {
+        "link": "Custom via URL",
+        "upload": "Upload your own"
+      }
+    }
+  },
+  "issues": {
+    "lost_wake_word": {
+      "title": "{device} can no longer load added wake words",
+      "description": "Its firmware was replaced, probably by an official update. It now listens for \"{wake_word}\". To use an added wake word again, open Wake word library and select the cog next to it."
+    }
+  }
+}

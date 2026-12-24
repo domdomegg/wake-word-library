@@ -1,0 +1,31 @@
+name: Build firmware
+
+# Builds the firmware in the open, so anyone can check that the released file
+# came from this source. The last step fails if it isn't the file the integration
+# expects. When it passes, attach the files to the release.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - run: firmware/build.sh dist
+      - uses: actions/attest-build-provenance@v3
+        with:
+          subject-path: dist/*.bin
+      - uses: actions/upload-artifact@v5
+        with:
+          name: firmware
+          path: dist/
+      - run: |
+          diff dist/firmware.json custom_components/wake_word_library/firmware.json
+          diff dist/manifest.json firmware/manifest.json
