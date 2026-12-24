@@ -2,6 +2,8 @@
 
 Give your [Home Assistant Voice Preview Edition](https://www.home-assistant.io/voice-pe/) a new wake word. Add one to your library by picking it, uploading your own or pasting a link, then choose which Voice PEs use it. No USB cable and no ESPHome.
 
+https://github.com/user-attachments/assets/753026a7-09c8-45bc-8b49-8962c6c8c100
+
 Choose from:
 
 - **Okay Nabu**, **Alexa**, **Hey Jarvis**, **Hey Mycroft**, **Okay Computer** and more from [ESPHome](https://github.com/esphome/micro-wake-word-models)
