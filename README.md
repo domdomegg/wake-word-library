@@ -9,7 +9,7 @@ Choose from:
 - **Okay Nabu**, **Alexa**, **Hey Jarvis**, **Hey Mycroft**, **Okay Computer** and more from [ESPHome](https://github.com/esphome/micro-wake-word-models)
 - [**domdomegg-nabu**](https://github.com/domdomegg/domdomegg-nabu), an "Okay Nabu" that hears you more often in everyday use
 - any model from a link
-- your own model, uploaded as a file
+- your own model, uploaded as a file. You can [make one with your voice](https://adamjones.me/wake-word-recorder/) in your browser
 
 Not sure which? [Try them in your browser](https://adamjones.me/wake-word-tester/) first.
 
